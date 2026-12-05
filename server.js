@@ -13,6 +13,19 @@ const VERIFY_TOKEN = process.env.META_VERIFY_TOKEN || 'metaflow_2026';
 const META_TOKEN = process.env.META_ACCESS_TOKEN;
 const PHONE_ID = process.env.META_PHONE_ID;
 
+async function sendWhatsAppPayload(cleanPhone, payload) {
+  const response = await fetch(`https://graph.facebook.com/v21.0/${PHONE_ID}/messages`, {
+    method: 'POST',
+    headers: {
+      'Authorization': `Bearer ${META_TOKEN}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify(payload)
+  });
+  const data = await response.json();
+  return { ok: response.ok, data };
+}
+
 // 1. Verificación Webhook de Meta
 app.get('/webhook', (req, res) => {
   if (req.query['hub.mode'] === 'subscribe' && req.query['hub.verify_token'] === VERIFY_TOKEN) {
@@ -38,7 +51,6 @@ app.post('/webhook', async (req, res) => {
 
       console.log('Mensaje entrante de:', phoneWithPlus, 'Texto:', text);
 
-      // Busca el lead con +57... o sin + (por si ya existía guardado sin +)
       let { data: leadsFound, error: findErr } = await supabase
         .from('leads')
         .select('*')
@@ -134,11 +146,14 @@ app.post('/api/leads', async (req, res) => {
   res.json({ success: true });
 });
 
-// 5. Enviar mensaje real hacia WhatsApp Cloud API
+// 5. Enviar mensaje real hacia WhatsApp Cloud API (texto o plantilla hello_world)
 app.post('/api/send', async (req, res) => {
-  const { lead_id, phone, text } = req.body;
+  const { lead_id, phone, text, useTemplate, templateName, languageCode } = req.body;
   try {
-    if (!text || !text.trim()) {
+    const tplName = templateName || 'hello_world';
+    const langCode = languageCode || 'en_US';
+
+    if (!useTemplate && (!text || !text.trim())) {
       return res.status(400).json({ error: 'El mensaje no puede estar vacío' });
     }
 
@@ -168,37 +183,67 @@ app.post('/api/send', async (req, res) => {
       });
     }
 
-    console.log('Enviando mensaje por Meta API a:', cleanPhone, 'desde PHONE_ID:', PHONE_ID);
+    const templatePayload = {
+      messaging_product: 'whatsapp',
+      to: cleanPhone,
+      type: 'template',
+      template: {
+        name: tplName,
+        language: { code: langCode }
+      }
+    };
 
-    const response = await fetch(`https://graph.facebook.com/v21.0/${PHONE_ID}/messages`, {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${META_TOKEN}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        messaging_product: 'whatsapp',
-        to: cleanPhone,
-        type: 'text',
-        text: { body: text }
-      })
+    const textPayload = {
+      messaging_product: 'whatsapp',
+      to: cleanPhone,
+      type: 'text',
+      text: { body: text }
+    };
+
+    let result;
+    let storedText = text;
+    let usedFallbackTemplate = false;
+
+    if (useTemplate) {
+      console.log('Enviando plantilla', tplName, 'a:', cleanPhone);
+      result = await sendWhatsAppPayload(cleanPhone, templatePayload);
+      storedText = `[Plantilla: ${tplName}]`;
+    } else {
+      console.log('Enviando mensaje de texto a:', cleanPhone, 'desde PHONE_ID:', PHONE_ID);
+      result = await sendWhatsAppPayload(cleanPhone, textPayload);
+
+      // Si Meta rechaza por ventana de 24h (131047), reintenta automáticamente con plantilla hello_world
+      if (!result.ok && result.data?.error?.code === 131047) {
+        console.log('Ventana de 24h cerrada (131047). Reintentando con plantilla', tplName);
+        result = await sendWhatsAppPayload(cleanPhone, templatePayload);
+        storedText = `[Plantilla ${tplName} - fuera de 24h] ${text}`;
+        usedFallbackTemplate = true;
+      }
+    }
+
+    if (!result.ok) {
+      console.error('Error de Meta API al enviar:', JSON.stringify(result.data));
+      return res.status(400).json({
+        error: result.data.error?.message || 'Error en Meta API',
+        details: result.data
+      });
+    }
+
+    if (lead_id) {
+      const { error: insertMsgErr } = await supabase
+        .from('messages')
+        .insert({ lead_id, sender: 'agent', text: storedText });
+
+      if (insertMsgErr) {
+        console.error('Error guardando mensaje saliente en Supabase:', insertMsgErr);
+      }
+    }
+
+    res.json({
+      success: true,
+      usedFallbackTemplate,
+      meta: result.data
     });
-
-    const data = await response.json();
-    if (!response.ok) {
-      console.error('Error de Meta API al enviar:', JSON.stringify(data));
-      return res.status(400).json({ error: data.error?.message || 'Error en Meta API', details: data });
-    }
-
-    const { error: insertMsgErr } = await supabase
-      .from('messages')
-      .insert({ lead_id, sender: 'agent', text });
-
-    if (insertMsgErr) {
-      console.error('Error guardando mensaje saliente en Supabase:', insertMsgErr);
-    }
-
-    res.json({ success: true, meta: data });
   } catch (err) {
     console.error('Error en POST /api/send:', err);
     res.status(500).json({ error: err.message });
