@@ -16,6 +16,7 @@ const PHONE_ID = process.env.META_PHONE_ID;
 // 1. Verificación Webhook de Meta
 app.get('/webhook', (req, res) => {
   if (req.query['hub.mode'] === 'subscribe' && req.query['hub.verify_token'] === VERIFY_TOKEN) {
+    console.log('Webhook verificado correctamente');
     return res.status(200).send(req.query['hub.challenge']);
   }
   res.sendStatus(403);
@@ -24,55 +25,104 @@ app.get('/webhook', (req, res) => {
 // 2. Recibir mensajes reales de WhatsApp
 app.post('/webhook', async (req, res) => {
   try {
+    console.log('POST /webhook recibido:', JSON.stringify(req.body));
+
     const changes = req.body.entry?.[0]?.changes?.[0]?.value;
     const msg = changes?.messages?.[0];
 
     if (msg && msg.type === 'text' && msg.from) {
-      const phone = '+' + String(msg.from).replace(/[^0-9]/g, '');
-      const name = changes.contacts?.[0]?.profile?.name || phone;
+      const rawDigits = String(msg.from).replace(/[^0-9]/g, '');
+      const phoneWithPlus = '+' + rawDigits;
+      const name = changes.contacts?.[0]?.profile?.name || phoneWithPlus;
       const text = msg.text.body;
 
-      let { data: lead } = await supabase.from('leads').select('*').eq('phone', phone).single();
+      console.log('Mensaje entrante de:', phoneWithPlus, 'Texto:', text);
+
+      // Busca el lead con +57... o sin + (por si ya existía guardado sin +)
+      let { data: leadsFound, error: findErr } = await supabase
+        .from('leads')
+        .select('*')
+        .in('phone', [phoneWithPlus, rawDigits]);
+
+      if (findErr) {
+        console.error('Error buscando lead en Supabase:', findErr);
+      }
+
+      let lead = leadsFound && leadsFound.length > 0 ? leadsFound[0] : null;
+
       if (!lead) {
         const newLead = {
           id: 'lead_' + Date.now(),
           name,
-          phone,
+          phone: phoneWithPlus,
           channel: 'whatsapp',
           stage: 'nuevo',
           value: 0,
           last_incoming_at: Date.now()
         };
+
         const { data: inserted, error: insertErr } = await supabase
           .from('leads')
           .insert(newLead)
           .select()
           .single();
-        lead = insertErr ? newLead : inserted;
+
+        if (insertErr) {
+          console.error('Error insertando nuevo lead en Supabase:', insertErr);
+          return res.sendStatus(200);
+        }
+        lead = inserted;
+        console.log('Lead creado:', lead.id);
       } else {
-        await supabase
+        const { error: updErr } = await supabase
           .from('leads')
           .update({ last_incoming_at: Date.now(), name })
           .eq('id', lead.id);
+
+        if (updErr) {
+          console.error('Error actualizando lead:', updErr);
+        }
       }
 
-      await supabase.from('messages').insert({
-        lead_id: lead.id,
-        sender: 'client',
-        text
-      });
+      const { error: msgErr } = await supabase
+        .from('messages')
+        .insert({
+          lead_id: lead.id,
+          sender: 'client',
+          text
+        });
+
+      if (msgErr) {
+        console.error('Error guardando mensaje entrante en Supabase:', msgErr);
+      } else {
+        console.log('Mensaje entrante guardado en Supabase para lead:', lead.id);
+      }
+    } else {
+      console.log('Evento en /webhook sin mensaje de texto (puede ser estado delivery/read u otro evento)');
     }
+
     res.sendStatus(200);
   } catch (err) {
-    console.error('Error webhook:', err);
+    console.error('Error crítico en POST /webhook:', err);
     res.sendStatus(200);
   }
 });
 
 // 3. API para que el CRM cargue datos de Supabase
 app.get('/api/data', async (req, res) => {
-  const { data: leads } = await supabase.from('leads').select('*').order('created_at', { ascending: false });
-  const { data: messages } = await supabase.from('messages').select('*').order('timestamp', { ascending: true });
+  const { data: leads, error: leadsErr } = await supabase
+    .from('leads')
+    .select('*')
+    .order('created_at', { ascending: false });
+
+  const { data: messages, error: msgsErr } = await supabase
+    .from('messages')
+    .select('*')
+    .order('timestamp', { ascending: true });
+
+  if (leadsErr) console.error('Error GET /api/data leads:', leadsErr);
+  if (msgsErr) console.error('Error GET /api/data messages:', msgsErr);
+
   res.json({ leads: leads || [], messages: messages || [] });
 });
 
@@ -95,7 +145,6 @@ app.post('/api/send', async (req, res) => {
     let targetPhone = phone || '';
     let cleanPhone = String(targetPhone).replace(/[^0-9]/g, '');
 
-    // Si el teléfono viene vacío o corrupto (como "+undefined"), intentamos obtenerlo del lead en Supabase
     if (!cleanPhone && lead_id) {
       const { data: leadRow } = await supabase
         .from('leads')
@@ -119,6 +168,8 @@ app.post('/api/send', async (req, res) => {
       });
     }
 
+    console.log('Enviando mensaje por Meta API a:', cleanPhone, 'desde PHONE_ID:', PHONE_ID);
+
     const response = await fetch(`https://graph.facebook.com/v21.0/${PHONE_ID}/messages`, {
       method: 'POST',
       headers: {
@@ -135,12 +186,21 @@ app.post('/api/send', async (req, res) => {
 
     const data = await response.json();
     if (!response.ok) {
-      return res.status(400).json({ error: data.error?.message || 'Error en Meta API' });
+      console.error('Error de Meta API al enviar:', JSON.stringify(data));
+      return res.status(400).json({ error: data.error?.message || 'Error en Meta API', details: data });
     }
 
-    await supabase.from('messages').insert({ lead_id, sender: 'agent', text });
+    const { error: insertMsgErr } = await supabase
+      .from('messages')
+      .insert({ lead_id, sender: 'agent', text });
+
+    if (insertMsgErr) {
+      console.error('Error guardando mensaje saliente en Supabase:', insertMsgErr);
+    }
+
     res.json({ success: true, meta: data });
   } catch (err) {
+    console.error('Error en POST /api/send:', err);
     res.status(500).json({ error: err.message });
   }
 });
