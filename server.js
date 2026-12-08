@@ -49,6 +49,7 @@ app.post('/webhook', async (req, res) => {
       const name = changes.contacts?.[0]?.profile?.name || phoneWithPlus;
       const text = msg.text.body;
       const nowIso = new Date().toISOString();
+      const nowMs = Date.now();
 
       console.log('Mensaje entrante de:', phoneWithPlus, 'Texto:', text);
 
@@ -65,14 +66,14 @@ app.post('/webhook', async (req, res) => {
 
       if (!lead) {
         const newLead = {
-          id: 'lead_' + Date.now(),
+          id: 'lead_' + nowMs,
           name,
           phone: phoneWithPlus,
           channel: 'whatsapp',
           stage: 'nuevo',
           value: 0,
           unread: true,
-          last_incoming_at: nowIso
+          last_incoming_at: nowMs
         };
 
         const { data: inserted, error: insertErr } = await supabase
@@ -93,7 +94,7 @@ app.post('/webhook', async (req, res) => {
           .update({
             name,
             unread: true,
-            last_incoming_at: nowIso
+            last_incoming_at: nowMs
           })
           .eq('id', lead.id);
 
