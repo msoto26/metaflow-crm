@@ -48,6 +48,7 @@ app.post('/webhook', async (req, res) => {
       const phoneWithPlus = '+' + rawDigits;
       const name = changes.contacts?.[0]?.profile?.name || phoneWithPlus;
       const text = msg.text.body;
+      const nowIso = new Date().toISOString();
 
       console.log('Mensaje entrante de:', phoneWithPlus, 'Texto:', text);
 
@@ -70,7 +71,8 @@ app.post('/webhook', async (req, res) => {
           channel: 'whatsapp',
           stage: 'nuevo',
           value: 0,
-          last_incoming_at: Date.now()
+          unread: true,
+          last_incoming_at: nowIso
         };
 
         const { data: inserted, error: insertErr } = await supabase
@@ -88,7 +90,11 @@ app.post('/webhook', async (req, res) => {
       } else {
         const { error: updErr } = await supabase
           .from('leads')
-          .update({ last_incoming_at: Date.now(), name })
+          .update({
+            name,
+            unread: true,
+            last_incoming_at: nowIso
+          })
           .eq('id', lead.id);
 
         if (updErr) {
@@ -101,7 +107,8 @@ app.post('/webhook', async (req, res) => {
         .insert({
           lead_id: lead.id,
           sender: 'client',
-          text
+          text,
+          created_at: nowIso
         });
 
       if (msgErr) {
@@ -117,6 +124,29 @@ app.post('/webhook', async (req, res) => {
   } catch (err) {
     console.error('Error crítico en POST /webhook:', err);
     res.sendStatus(200);
+  }
+});
+
+// 2.1 Marcar conversación como leída al abrirla en el CRM
+app.post('/api/leads/:id/read', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { data, error } = await supabase
+      .from('leads')
+      .update({ unread: false })
+      .eq('id', id)
+      .select()
+      .single();
+
+    if (error) {
+      console.error('Error marcando lead como leído:', error);
+      return res.status(400).json({ error });
+    }
+
+    res.json({ success: true, lead: data });
+  } catch (err) {
+    console.error('Error en POST /api/leads/:id/read:', err);
+    res.status(500).json({ error: err.message });
   }
 });
 
